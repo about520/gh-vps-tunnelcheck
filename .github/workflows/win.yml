@@ -289,16 +289,28 @@ jobs:
             Start-Sleep -Seconds 2
           }
 
-          function Wait-Addr([string]$file, [int]$sec) {
+          function Read-Logs([string]$f1, [string]$f2) {
+            $t = ''
+            foreach ($f in @($f1,$f2)) {
+              if ($f) { try { $t += [string](Get-Content $f -Raw -ErrorAction SilentlyContinue) } catch {} }
+            }
+            return $t
+          }
+
+          function Find-Addr([string]$t) {
+            if (-not $t) { return '' }
+            $m = [regex]::Match($t, 'tcp://([A-Za-z0-9][A-Za-z0-9.\-]*:\d{2,5})')
+            if ($m.Success) { return $m.Groups[1].Value }
+            $m = [regex]::Match($t, '([A-Za-z0-9][A-Za-z0-9.\-]*(?:\.pinggy-free\.link|\.pinggy\.link|\.ngrok\.io|\.ngrok-free\.app|\.ngrok\.app|\.ngrok-free\.dev|bore\.pub):\d{2,5})')
+            if ($m.Success) { return $m.Groups[1].Value }
+            return ''
+          }
+
+          function Wait-Addr([string]$f1, [string]$f2, [int]$sec) {
             for ($i = 0; $i -lt $sec; $i++) {
               Start-Sleep -Seconds 2
-              $t = ''
-              try { $t = [string](Get-Content $file -Raw -ErrorAction SilentlyContinue) } catch {}
-              if ($t) {
-                $m = [regex]::Match($t, 'tcp://([A-Za-z0-9][A-Za-z0-9.\-]*:\d{2,5})')
-                if (-not $m.Success) { $m = [regex]::Match($t, '([A-Za-z0-9][A-Za-z0-9.\-]*(?:\.pinggy-free\.link|\.pinggy\.link|\.ngrok\.io|\.ngrok-free\.app|\.ngrok\.app|\.ngrok-free\.dev|bore\.pub):\d{2,5})') }
-                if ($m.Success) { return $m.Groups[1].Value }
-              }
+              $a = Find-Addr (Read-Logs $f1 $f2)
+              if ($a) { return $a }
             }
             return ''
           }
@@ -318,7 +330,7 @@ jobs:
             $e = Join-Path $env:TEMP 'ngrok.err'
             Remove-Item $o,$e -ErrorAction SilentlyContinue
             Start-Process -FilePath $exe -ArgumentList 'tcp','3389','--authtoken',$env:NGROK_TOKEN,'--log=stdout','--log-format=logfmt' -RedirectStandardOutput $o -RedirectStandardError $e -NoNewWindow
-            $a = Wait-Addr $o 40
+            $a = Wait-Addr $o $e 40
             if (-not $a) {
               Write-Host ('ngrok 未出地址: ' + [string](Get-Content $o -Raw -ErrorAction SilentlyContinue))
               return $false
@@ -331,16 +343,31 @@ jobs:
 
           function Start-Pinggy {
             $o = Join-Path $env:TEMP 'pinggy.log'
-            Remove-Item $o -ErrorAction SilentlyContinue
-            $c = 'ssh -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o PreferredAuthentications=password -o PubkeyAuthentication=no -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -R0:localhost:3389 tcp@free.pinggy.io < NUL > "' + $o + '" 2>&1'
-            Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', $c -WindowStyle Hidden
-            $a = Wait-Addr $o 40
+            $e = Join-Path $env:TEMP 'pinggy.err'
+            Remove-Item $o,$e -ErrorAction SilentlyContinue
+            $bashExe = $null
+            foreach ($b in @('C:\Program Files\Git\bin\bash.exe','C:\Program Files\Git\usr\bin\bash.exe')) {
+              if (Test-Path $b) { $bashExe = $b; break }
+            }
+            $sshLine = 'ssh -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PreferredAuthentications=password -o PubkeyAuthentication=no -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ConnectTimeout=25 -R0:localhost:3389 tcp@free.pinggy.io < /dev/null'
+            if ($bashExe) {
+              $sh = Join-Path $env:TEMP 'pinggy.sh'
+              Set-Content -Path $sh -Value $sshLine -Encoding ASCII -Force
+              $shU = $sh -replace '\\','/'
+              Write-Host ('pinggy 用 bash 启动: ' + $bashExe)
+              Start-Process -FilePath $bashExe -ArgumentList $shU -RedirectStandardOutput $o -RedirectStandardError $e -NoNewWindow
+            } else {
+              Write-Host 'pinggy 用 cmd 启动'
+              $c = $sshLine -replace '/dev/null','NUL'
+              Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', ($c + ' > "' + $o + '" 2>&1') -WindowStyle Hidden
+            }
+            $a = Wait-Addr $o $e 40
             if (-not $a) {
-              Write-Host ('pinggy 未出地址: ' + [string](Get-Content $o -Raw -ErrorAction SilentlyContinue))
+              Write-Host ('pinggy 未出地址，输出: ' + (Read-Logs $o $e))
               return $false
             }
             $script:TAddr = $a
-            $script:TKind = 'pinggy（每 50 分钟自动换新地址）'
+            $script:TKind = 'pinggy（每 50 分钟换新地址）'
             $script:TTtl = 50
             return $true
           }
