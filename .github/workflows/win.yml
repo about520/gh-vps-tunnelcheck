@@ -1,0 +1,429 @@
+name: win-vps
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: '最长运行分钟数'
+        required: false
+        default: '350'
+      note:
+        description: '备注（可留空）'
+        required: false
+        default: ''
+      ngrok_token:
+        description: '（可选）ngrok 密钥，填了更稳、不限时'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: win-vps
+  cancel-in-progress: false
+
+jobs:
+  win:
+    runs-on: windows-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 开 RDP + 中文环境 + 隧道
+        shell: pwsh
+        timeout-minutes: 350
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_MINUTES: ${{ inputs.minutes }}
+          NGROK_TOKEN: ${{ inputs.ngrok_token }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Add-Type -AssemblyName System.DirectoryServices.AccountManagement
+
+          function Test-Pw([string]$user, [string]$pass) {
+            try {
+              $ctx = New-Object System.DirectoryServices.AccountManagement.PrincipalContext('Machine')
+              return $ctx.ValidateCredentials($user, $pass)
+            } catch { return $false }
+          }
+
+          Write-Host '=== 1. 账户信息（设置前）==='
+          $before = Get-LocalUser -Name 'runneradmin' -ErrorAction SilentlyContinue
+          if ($before) { Write-Host ('Enabled=' + $before.Enabled + ' PwExpires=' + $before.PasswordExpires + ' LastSet=' + $before.PasswordLastSet) }
+          else { Write-Host 'runneradmin 不存在！'; Get-LocalUser | ForEach-Object { Write-Host ('  本地账户: ' + $_.Name) } }
+
+          Write-Host '=== 2. 设置密码（多候选，逐个实测）==='
+          $cands = @('Runner2024', 'Runner2024!', 'Gh2024vps')
+          $pw = $null
+          foreach ($c in $cands) {
+            try {
+              $sec = ConvertTo-SecureString $c -AsPlainText -Force
+              Set-LocalUser -Name 'runneradmin' -Password $sec -ErrorAction Stop
+              Start-Sleep -Seconds 2
+              if (Test-Pw 'runneradmin' $c) { $pw = $c; Write-Host ('  ✅ 可用密码: ' + $c); break }
+              else { Write-Host ('  ⚠️ 设了 ' + $c + ' 但验证不过') }
+            } catch { Write-Host ('  ❌ ' + $c + ' 设置失败: ' + $_) }
+          }
+          if (-not $pw) { Write-Host '所有候选密码都失败！' }
+
+          Write-Host '=== 3. 启用账户 / 不过期 / 加组 ==='
+          Enable-LocalUser -Name 'runneradmin' -ErrorAction SilentlyContinue
+          Set-LocalUser -Name 'runneradmin' -PasswordNeverExpires $true -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group 'Remote Desktop Users' -Member 'runneradmin' -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group 'Administrators' -Member 'runneradmin' -ErrorAction SilentlyContinue
+          $after = Get-LocalUser -Name 'runneradmin'
+          Write-Host ('Enabled=' + $after.Enabled + ' PwExpires=' + $after.PasswordExpires)
+
+          Write-Host '=== 4. 开远程桌面 ==='
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 0
+          Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue
+          Set-Service -Name TermService -StartupType Automatic
+          Start-Service TermService -ErrorAction SilentlyContinue
+          $ts = (Get-Service TermService).Status
+          Write-Host ('TermService = ' + $ts)
+          $hostname = $env:COMPUTERNAME
+          Write-Host ('主机名 = ' + $hostname)
+
+          Write-Host '=== 5. 中文环境（后台安装，不影响出机速度）==='
+          $cnB64 = @(
+            '77u/IyDkuK3mlofnjq/looMgdjIg4oCU4oCUIOS4jeazqOmUgOOAgeS4jemHjeWQr+acuuWZqO+8jOebtOaOpeWIt+aWsOahjOmd'
+            'ouWkluWjswojIOmAgueUqOS6jiBHaXRIdWIgQWN0aW9ucyB3aW5kb3dzLWxhdGVzdCAoV2luZG93cyBTZXJ2ZXIgMjAyNSkg55qE'
+            'IHJ1bm5lcmFkbWluIOS8muivnQokRXJyb3JBY3Rpb25QcmVmZXJlbmNlID0gJ0NvbnRpbnVlJwokUHJvZ3Jlc3NQcmVmZXJlbmNl'
+            'ID0gJ1NpbGVudGx5Q29udGludWUnCgokZGVzayA9ICdDOlxVc2Vyc1xydW5uZXJhZG1pblxEZXNrdG9wJwppZiAoLW5vdCAoVGVz'
+            'dC1QYXRoICRkZXNrKSkgeyB0cnkgeyBOZXctSXRlbSAtUGF0aCAkZGVzayAtSXRlbVR5cGUgRGlyZWN0b3J5IC1Gb3JjZSB8IE91'
+            'dC1OdWxsIH0gY2F0Y2gge30gfQokbG9nID0gSm9pbi1QYXRoICRkZXNrICfkuK3mlofor4rmlq0udHh0JwokcmVhZHkgPSBKb2lu'
+            'LVBhdGggJGVudjpURU1QICdjbi1yZWFkeS50eHQnClJlbW92ZS1JdGVtICRyZWFkeSAtRm9yY2UgLUVycm9yQWN0aW9uIFNpbGVu'
+            'dGx5Q29udGludWUKCiRsaW5lcyA9IE5ldy1PYmplY3QgU3lzdGVtLkNvbGxlY3Rpb25zLkFycmF5TGlzdApmdW5jdGlvbiBMKFtz'
+            'dHJpbmddJG0pIHsKICAkdCA9ICdbJyArIChHZXQtRGF0ZSkuVG9TdHJpbmcoJ0hIOm1tOnNzJykgKyAnXSAnICsgJG0KICBbdm9p'
+            'ZF0kbGluZXMuQWRkKCR0KQogIHRyeSB7ICR0IHwgT3V0LUZpbGUgLUZpbGVQYXRoICRsb2cgLUFwcGVuZCAtRW5jb2RpbmcgdXRm'
+            'OCB9IGNhdGNoIHt9CiAgV3JpdGUtSG9zdCAkdAp9CmZ1bmN0aW9uIFNhdmUtU3RhdGUoW3N0cmluZ10kdWksIFtzdHJpbmddJGxw'
+            'LCBbc3RyaW5nXSRpbWUsIFtzdHJpbmddJG5vdGUpIHsKICAkc3QgPSBAKAogICAgKCd1aT0nICsgJHVpKSwKICAgICgnbGFuZ3Bh'
+            'Y2s9JyArICRscCksCiAgICAoJ2ltZT0nICsgJGltZSksCiAgICAoJ25vdGU9JyArICRub3RlKQogICkgLWpvaW4gImBuIgogIHRy'
+            'eSB7IFNldC1Db250ZW50IC1QYXRoICRyZWFkeSAtVmFsdWUgJHN0IC1FbmNvZGluZyBVVEY4IH0gY2F0Y2gge30KfQoKTCAnPT09'
+            'IOS4reaWh+eOr+WigyB2MiDlvIDlp4sgPT09JwpTYXZlLVN0YXRlICdGYWxzZScgJ0ZhbHNlJyAnRmFsc2UnICfmraPlnKjmo4Dm'
+            'tYsnCgojIC0tLS0tLS0tLS0gMC4g546w54q2IC0tLS0tLS0tLS0KJGxwRGlyID0gSm9pbi1QYXRoICRlbnY6d2luZGlyICdTeXN0'
+            'ZW0zMlx6aC1DTicKJG11aUNvdW50ID0gMAp0cnkgeyAkbXVpQ291bnQgPSAoR2V0LUNoaWxkSXRlbSAkbHBEaXIgLUZpbHRlciAn'
+            'Ki5tdWknIC1FcnJvckFjdGlvbiBTaWxlbnRseUNvbnRpbnVlIHwgTWVhc3VyZS1PYmplY3QpLkNvdW50IH0gY2F0Y2gge30KTCAo'
+            'J+ezu+e7nyB6aC1DTiDor63oqIDotYTmupDmlofku7bmlbAgPSAnICsgJG11aUNvdW50KQp0cnkgewogICRsaXN0ID0gR2V0LVdp'
+            'blVzZXJMYW5ndWFnZUxpc3QKICBMICgn55So5oi36K+t6KiA5YiX6KGoID0gJyArICgoJGxpc3QgfCBGb3JFYWNoLU9iamVjdCB7'
+            'ICRfLkxhbmd1YWdlVGFnIH0pIC1qb2luICcsICcpKQp9IGNhdGNoIHsgTCAoJ+ivu+ivreiogOWIl+ihqOWksei0pTogJyArICRf'
+            'KSB9CnRyeSB7IEwgKCfmmL7npLror63oqIDopobnm5YgPSAnICsgW3N0cmluZ10oR2V0LVdpblVJTGFuZ3VhZ2VPdmVycmlkZSkp'
+            'IH0gY2F0Y2gge30KdHJ5IHsgTCAoJ+W9k+WJjeaWh+WMliA9ICcgKyAoR2V0LUN1bHR1cmUpLk5hbWUgKyAnIC8g57O757uf5Yy6'
+            '5Z+fID0gJyArIChHZXQtV2luU3lzdGVtTG9jYWxlKS5OYW1lKSB9IGNhdGNoIHt9CgojIC0tLS0tLS0tLS0gMS4g5pe25Yy6IC8g'
+            '5Yy65Z+f77yI56uL5Y2z55Sf5pWI77yJIC0tLS0tLS0tLS0KdHJ5IHsgU2V0LVRpbWVab25lIC1JZCAnQ2hpbmEgU3RhbmRhcmQg'
+            'VGltZScgLUVycm9yQWN0aW9uIFN0b3A7IEwgJ+aXtuWMuiAtPiDljJfkuqwgIE9LJyB9IGNhdGNoIHsgTCAoJ+aXtuWMuuWksei0'
+            'pTogJyArICRfKSB9CnRyeSB7IFNldC1DdWx0dXJlIC1DdWx0dXJlSW5mbyAnemgtQ04nIC1FcnJvckFjdGlvbiBTdG9wOyBMICfl'
+            'jLrln5/moLzlvI8gLT4g5Lit5paHICBPSycgfSBjYXRjaCB7IEwgKCfljLrln5/moLzlvI/lpLHotKU6ICcgKyAkXykgfQp0cnkg'
+            'eyBTZXQtV2luSG9tZUxvY2F0aW9uIC1HZW9JZCA0NSAtRXJyb3JBY3Rpb24gU3RvcDsgTCAn5Zu95a62L+WcsOWMuiAtPiDkuK3l'
+            'm70gIE9LJyB9IGNhdGNoIHsgTCAoJ+WbveWuti/lnLDljLrlpLHotKU6ICcgKyAkXykgfQoKIyAtLS0tLS0tLS0tIDIuIOaJk+mA'
+            'miBXaW5kb3dzIFVwZGF0Ze+8iOivreiogOWMhei1sCBXVSDkuIvovb3vvIkgLS0tLS0tLS0tLQokd3VQb2xpY2llcyA9IEAoCiAg'
+            'J0hLTE06XFNPRlRXQVJFXFBvbGljaWVzXE1pY3Jvc29mdFxXaW5kb3dzXFdpbmRvd3NVcGRhdGUnLAogICdIS0xNOlxTT0ZUV0FS'
+            'RVxQb2xpY2llc1xNaWNyb3NvZnRcV2luZG93c1xXaW5kb3dzVXBkYXRlXEFVJywKICAnSEtMTTpcU09GVFdBUkVcTWljcm9zb2Z0'
+            'XFdpbmRvd3NcQ3VycmVudFZlcnNpb25cV2luZG93c1VwZGF0ZVxBdXRvIFVwZGF0ZScKKQpmb3JlYWNoICgkayBpbiAkd3VQb2xp'
+            'Y2llcykgewogIHRyeSB7CiAgICBpZiAoVGVzdC1QYXRoICRrKSB7CiAgICAgIGZvcmVhY2ggKCRuIGluIEAoJ05vQXV0b1VwZGF0'
+            'ZScsJ0Rpc2FibGVXaW5kb3dzVXBkYXRlQWNjZXNzJywnU2V0RGlzYWJsZVVYV1VBY2Nlc3MnLCdVc2VXVVNlcnZlcicsJ0RvTm90'
+            'Q29ubmVjdFRvV2luZG93c1VwZGF0ZUludGVybmV0TG9jYXRpb25zJykpIHsKICAgICAgICBSZW1vdmUtSXRlbVByb3BlcnR5IC1Q'
+            'YXRoICRrIC1OYW1lICRuIC1Gb3JjZSAtRXJyb3JBY3Rpb24gU2lsZW50bHlDb250aW51ZQogICAgICB9CiAgICAgIEwgKCflt7Lm'
+            'uIXnkIYgV1Ug562W55WlOiAnICsgJGspCiAgICB9CiAgfSBjYXRjaCB7fQp9CmZvcmVhY2ggKCRzdmMgaW4gQCgnd3VhdXNlcnYn'
+            'LCdiaXRzJywnY3J5cHRzdmMnLCdtc2lzZXJ2ZXInLCdUcnVzdGVkSW5zdGFsbGVyJykpIHsKICB0cnkgewogICAgU2V0LVNlcnZp'
+            'Y2UgLU5hbWUgJHN2YyAtU3RhcnR1cFR5cGUgTWFudWFsIC1FcnJvckFjdGlvbiBTaWxlbnRseUNvbnRpbnVlCiAgICBTdGFydC1T'
+            'ZXJ2aWNlIC1OYW1lICRzdmMgLUVycm9yQWN0aW9uIFNpbGVudGx5Q29udGludWUKICAgIEwgKCfmnI3liqEgJyArICRzdmMgKyAn'
+            'ID0gJyArIChHZXQtU2VydmljZSAkc3ZjKS5TdGF0dXMpCiAgfSBjYXRjaCB7IEwgKCfmnI3liqEgJyArICRzdmMgKyAnIOWQr+WK'
+            'qOWksei0pTogJyArICRfKSB9Cn0KCiMgLS0tLS0tLS0tLSAzLiDoo4XkuK3mlofor63oqIDljIXvvIjkuInmnaHot6/vvIzpgJDm'
+            'naHor5XvvIznm7TliLDor63oqIDotYTmupDnnJ/okL3lnLDvvIkgLS0tLS0tLS0tLQpmdW5jdGlvbiBUZXN0LUxhbmdQYWNrIHsK'
+            'ICB0cnkgewogICAgJG4gPSAoR2V0LUNoaWxkSXRlbSAoSm9pbi1QYXRoICRlbnY6d2luZGlyICdTeXN0ZW0zMlx6aC1DTicpIC1G'
+            'aWx0ZXIgJyoubXVpJyAtRXJyb3JBY3Rpb24gU2lsZW50bHlDb250aW51ZSB8IE1lYXN1cmUtT2JqZWN0KS5Db3VudAogICAgcmV0'
+            'dXJuICgkbiAtZ2UgNSkKICB9IGNhdGNoIHsgcmV0dXJuICRmYWxzZSB9Cn0KCmlmICgtbm90IChUZXN0LUxhbmdQYWNrKSkgewog'
+            'IEwgJ+ivreiogOWMhei/mOayoeijhe+8jOW8gOWni+Wuieijhe+8iOi/meS4gOatpeacgOaFou+8jOWPr+iDveimgSA1LTE1IOWI'
+            'humSn++8iScKCiAgIyDot68gMTogTGFuZ3VhZ2VQYWNrTWFuYWdlbWVudAogIHRyeSB7CiAgICBJbXBvcnQtTW9kdWxlIExhbmd1'
+            'YWdlUGFja01hbmFnZW1lbnQgLUVycm9yQWN0aW9uIFN0b3AKICAgIEwgJ+i3rzEgSW5zdGFsbC1MYW5ndWFnZSAtQ29weVRvU2V0'
+            'dGluZ3MgLi4uJwogICAgSW5zdGFsbC1MYW5ndWFnZSAtTGFuZ3VhZ2UgJ3poLUNOJyAtQ29weVRvU2V0dGluZ3MgLUVycm9yQWN0'
+            'aW9uIFN0b3AKICAgIEwgJ+i3rzEg6L+U5Zue5oiQ5YqfJwogIH0gY2F0Y2ggeyBMICgn6LevMSDlpLHotKU6ICcgKyAkXy5FeGNl'
+            'cHRpb24uTWVzc2FnZSkgfQoKICAjIOi3ryAyOiBXaW5kb3dzIOWKn+iDve+8iOaMiemcgOWKn+iDve+8iQogIGlmICgtbm90IChU'
+            'ZXN0LUxhbmdQYWNrKSkgewogICAgZm9yZWFjaCAoJGNhcCBpbiBAKCdMYW5ndWFnZS5CYXNpY35+fnpoLUNOfjAuMC4xLjAnLCdM'
+            'YW5ndWFnZS5Gb250cy5IYW5zfn5+dW5kLVpIfjAuMC4xLjAnKSkgewogICAgICB0cnkgewogICAgICAgIEwgKCfot68yIEFkZC1X'
+            'aW5kb3dzQ2FwYWJpbGl0eSAnICsgJGNhcCArICcgLi4uJykKICAgICAgICAkciA9IEFkZC1XaW5kb3dzQ2FwYWJpbGl0eSAtT25s'
+            'aW5lIC1OYW1lICRjYXAgLUVycm9yQWN0aW9uIFN0b3AKICAgICAgICBMICgn6LevMiAnICsgJGNhcCArICcgLT4gUmVzdGFydE5l'
+            'ZWRlZD0nICsgJHIuUmVzdGFydE5lZWRlZCkKICAgICAgfSBjYXRjaCB7IEwgKCfot68yICcgKyAkY2FwICsgJyDlpLHotKU6ICcg'
+            'KyAkXy5FeGNlcHRpb24uTWVzc2FnZSkgfQogICAgfQogIH0KCiAgIyDot68gMzogRElTTQogIGlmICgtbm90IChUZXN0LUxhbmdQ'
+            'YWNrKSkgewogICAgdHJ5IHsKICAgICAgTCAn6LevMyBESVNNIEFkZC1DYXBhYmlsaXR5IC4uLicKICAgICAgJGQgPSAmIGRpc20u'
+            'ZXhlIC9PbmxpbmUgL0FkZC1DYXBhYmlsaXR5IC9DYXBhYmlsaXR5TmFtZTpMYW5ndWFnZS5CYXNpY35+fnpoLUNOfjAuMC4xLjAg'
+            'L05vUmVzdGFydCAyPiYxCiAgICAgIEwgKCfot68zIOi+k+WHujogJyArICgoJGQgfCBTZWxlY3QtT2JqZWN0IC1MYXN0IDMpIC1q'
+            'b2luICcgJykpCiAgICB9IGNhdGNoIHsgTCAoJ+i3rzMg5aSx6LSlOiAnICsgJF8pIH0KICB9Cn0gZWxzZSB7CiAgTCAn6K+t6KiA'
+            '6LWE5rqQ5bey5a2Y5Zyo77yM6Lez6L+H5a6J6KOFJwp9CgokbGFuZ09rID0gVGVzdC1MYW5nUGFjawpMICgn6K+t6KiA5YyF6JC9'
+            '5ZywID0gJyArICRsYW5nT2spCgojIC0tLS0tLS0tLS0gNC4g5oqK5Lit5paH5YaZ6L+b5omA5pyJ6K+l5YaZ55qE5Zyw5pa5IC0t'
+            'LS0tLS0tLS0KdHJ5IHsKICAkbGwgPSBOZXctV2luVXNlckxhbmd1YWdlTGlzdCAnemgtQ04nCiAgaWYgKC1ub3QgKCRsbCB8IFdo'
+            'ZXJlLU9iamVjdCB7ICRfLkxhbmd1YWdlVGFnIC1lcSAnZW4tVVMnIH0pKSB7IFt2b2lkXSRsbC5BZGQoJ2VuLVVTJykgfQogIFNl'
+            'dC1XaW5Vc2VyTGFuZ3VhZ2VMaXN0IC1MYW5ndWFnZUxpc3QgJGxsIC1Gb3JjZQogIEwgJ+eUqOaIt+ivreiogOWIl+ihqCAtPiDk'
+            'uK3mlofkvJjlhYggIE9LJwp9IGNhdGNoIHsgTCAoJ+eUqOaIt+ivreiogOWIl+ihqOWksei0pTogJyArICRfKSB9Cgp0cnkgewog'
+            'IFNldC1XaW5VSUxhbmd1YWdlT3ZlcnJpZGUgLUxhbmd1YWdlICd6aC1DTicgLUVycm9yQWN0aW9uIFN0b3AKICBMICgn5pi+56S6'
+            '6K+t6KiA6KaG55uWIC0+ICcgKyBbc3RyaW5nXShHZXQtV2luVUlMYW5ndWFnZU92ZXJyaWRlKSkKfSBjYXRjaCB7IEwgKCfmmL7n'
+            'pLror63oqIDopobnm5blpLHotKU6ICcgKyAkXykgfQoKdHJ5IHsKICAkayA9ICdIS0xNOlxTWVNURU1cQ3VycmVudENvbnRyb2xT'
+            'ZXRcQ29udHJvbFxNVUlcU2V0dGluZ3MnCiAgaWYgKC1ub3QgKFRlc3QtUGF0aCAkaykpIHsgTmV3LUl0ZW0gLVBhdGggJGsgLUZv'
+            'cmNlIHwgT3V0LU51bGwgfQogIFNldC1JdGVtUHJvcGVydHkgLVBhdGggJGsgLU5hbWUgJ1ByZWZlcnJlZFVJTGFuZ3VhZ2VzJyAt'
+            'VmFsdWUgQCgnemgtQ04nLCdlbi1VUycpIC1UeXBlIE11bHRpU3RyaW5nIC1Gb3JjZQogIEwgJ+ezu+e7n+aYvuekuuivreiogOWB'
+            'j+WlvSAtPiB6aC1DTiAgT0snCn0gY2F0Y2ggeyBMICgn57O757uf5pi+56S66K+t6KiA5YGP5aW95aSx6LSlOiAnICsgJF8pIH0K'
+            'CiMg5b2T5YmN55So5oi35rOo5YaM6KGo77yI5qGM6Z2i5aSW5aOz6YeN5ZCv5ZCO6K+76L+Z6YeM77yJCnRyeSB7CiAgJGN1RGVz'
+            'a3RvcCA9ICdIS0NVOlxDb250cm9sIFBhbmVsXERlc2t0b3AnCiAgU2V0LUl0ZW1Qcm9wZXJ0eSAtUGF0aCAkY3VEZXNrdG9wIC1O'
+            'YW1lICdQcmVmZXJyZWRVSUxhbmd1YWdlcycgLVZhbHVlIEAoJ3poLUNOJywnZW4tVVMnKSAtVHlwZSBNdWx0aVN0cmluZyAtRm9y'
+            'Y2UKICAkY3VDYWNoZSA9ICdIS0NVOlxDb250cm9sIFBhbmVsXERlc2t0b3BcTXVpQ2FjaGVkJwogIGlmICgtbm90IChUZXN0LVBh'
+            'dGggJGN1Q2FjaGUpKSB7IE5ldy1JdGVtIC1QYXRoICRjdUNhY2hlIC1Gb3JjZSB8IE91dC1OdWxsIH0KICBTZXQtSXRlbVByb3Bl'
+            'cnR5IC1QYXRoICRjdUNhY2hlIC1OYW1lICdNYWNoaW5lUHJlZmVycmVkVUlMYW5ndWFnZXMnIC1WYWx1ZSBAKCd6aC1DTicsJ2Vu'
+            'LVVTJykgLVR5cGUgTXVsdGlTdHJpbmcgLUZvcmNlCiAgU2V0LUl0ZW1Qcm9wZXJ0eSAtUGF0aCAnSEtDVTpcQ29udHJvbCBQYW5l'
+            'bFxJbnRlcm5hdGlvbmFsJyAtTmFtZSAnTG9jYWxlTmFtZScgLVZhbHVlICd6aC1DTicgLVR5cGUgU3RyaW5nIC1Gb3JjZQogIFNl'
+            'dC1JdGVtUHJvcGVydHkgLVBhdGggJ0hLQ1U6XENvbnRyb2wgUGFuZWxcSW50ZXJuYXRpb25hbCcgLU5hbWUgJ3NMYW5ndWFnZScg'
+            'LVZhbHVlICdDSFMnIC1UeXBlIFN0cmluZyAtRm9yY2UKICBMICflvZPliY3nlKjmiLcgVUkg6K+t6KiAIC0+IHpoLUNOICBPSycK'
+            'fSBjYXRjaCB7IEwgKCflvZPliY3nlKjmiLcgVUkg6K+t6KiA5aSx6LSlOiAnICsgJF8pIH0KCnRyeSB7CiAgJGxpc3QgPSBOZXct'
+            'V2luVXNlckxhbmd1YWdlTGlzdCAnemgtQ04nCiAgJGxpc3RbMF0uSW5wdXRNZXRob2RUaXBzLkNsZWFyKCkKICAkbGlzdFswXS5J'
+            'bnB1dE1ldGhvZFRpcHMuQWRkKCcwODA0Ons4MUQ0RTlDOS0xRDNCLTQxQkMtOUU2Qy00QjQwQkY3OUUzNUV9e0ZBNTUwQjA0LTVB'
+            'RDctNDExRi1BNUFDLUNBMDM4RUM1MTVEN30nKQogIFNldC1XaW5Vc2VyTGFuZ3VhZ2VMaXN0IC1MYW5ndWFnZUxpc3QgJGxpc3Qg'
+            'LUZvcmNlCiAgTCAn6buY6K6k6L6T5YWl5rOVIC0+IOW+rui9r+aLvOmfsyAgT0snCn0gY2F0Y2ggeyBMICgn6buY6K6k6L6T5YWl'
+            '5rOV6K6+572u5aSx6LSlOiAnICsgJF8pIH0KCiMgLS0tLS0tLS0tLSA1LiDkuI3ms6jplIDvvJrph43lkK/moYzpnaLlpJblo7Pv'
+            'vIzorqnmlrDor63oqIDnlJ/mlYggLS0tLS0tLS0tLQpmdW5jdGlvbiBSZXN0YXJ0LVNoZWxsIHsKICBMICfph43lkK/moYzpnaLl'
+            'pJblo7PvvIhleHBsb3JlciAvIOW8gOWni+iPnOWNlSAvIOaQnOe0ou+8iScKICBmb3JlYWNoICgkcCBpbiBAKCdTdGFydE1lbnVF'
+            'eHBlcmllbmNlSG9zdCcsJ1NoZWxsRXhwZXJpZW5jZUhvc3QnLCdTZWFyY2hIb3N0JywnVGV4dElucHV0SG9zdCcsJ2N0Zm1vbicp'
+            'KSB7CiAgICB0cnkgeyBHZXQtUHJvY2VzcyAtTmFtZSAkcCAtRXJyb3JBY3Rpb24gU2lsZW50bHlDb250aW51ZSB8IFN0b3AtUHJv'
+            'Y2VzcyAtRm9yY2UgLUVycm9yQWN0aW9uIFNpbGVudGx5Q29udGludWUgfSBjYXRjaCB7fQogIH0KICB0cnkgeyBHZXQtUHJvY2Vz'
+            'cyAtTmFtZSBleHBsb3JlciAtRXJyb3JBY3Rpb24gU2lsZW50bHlDb250aW51ZSB8IFN0b3AtUHJvY2VzcyAtRm9yY2UgLUVycm9y'
+            'QWN0aW9uIFNpbGVudGx5Q29udGludWUgfSBjYXRjaCB7fQogIFN0YXJ0LVNsZWVwIC1TZWNvbmRzIDQKICBpZiAoLW5vdCAoR2V0'
+            'LVByb2Nlc3MgLU5hbWUgZXhwbG9yZXIgLUVycm9yQWN0aW9uIFNpbGVudGx5Q29udGludWUpKSB7CiAgICB0cnkgeyBTdGFydC1Q'
+            'cm9jZXNzIGV4cGxvcmVyLmV4ZSB9IGNhdGNoIHsgTCAoJ+aJi+WKqOaLiei1tyBleHBsb3JlciDlpLHotKU6ICcgKyAkXykgfQog'
+            'IH0KICBTdGFydC1TbGVlcCAtU2Vjb25kcyAzCiAgTCAoJ2V4cGxvcmVyIOi/kOihjOS4rSA9ICcgKyBbYm9vbF0oR2V0LVByb2Nl'
+            'c3MgLU5hbWUgZXhwbG9yZXIgLUVycm9yQWN0aW9uIFNpbGVudGx5Q29udGludWUpKQp9CgojIOWPquacieecn+ijheS4iuS6huiv'
+            'reiogOWMhe+8jOWIt+WkluWjs+aJjeacieaEj+S5iQppZiAoJGxhbmdPaykgeyBSZXN0YXJ0LVNoZWxsIH0gZWxzZSB7IEwgJ+iv'
+            'reiogOWMheayoeijheS4iu+8jOWFiOS4jeWIt+WkluWjs++8iOWIt+S6huS5n+S4jeS8muWPmOS4reaWh++8iScgfQoKIyAtLS0t'
+            'LS0tLS0tIDYuIOS4reaWh+i+k+WFpeazleWFnOW6le+8iOWwj+eLvOavq++8iSAtLS0tLS0tLS0tCiRpbWVPayA9ICRsYW5nT2sK'
+            'aWYgKC1ub3QgJGltZU9rKSB7CiAgdHJ5IHsKICAgICRleGUgPSBKb2luLVBhdGggJGVudjpURU1QICd3ZWFzZWwtc2V0dXAuZXhl'
+            'JwogICAgaWYgKC1ub3QgKFRlc3QtUGF0aCAkZXhlKSkgewogICAgICBJbnZva2UtV2ViUmVxdWVzdCAtVXJpICdodHRwczovL2dp'
+            'dGh1Yi5jb20vcmltZS93ZWFzZWwvcmVsZWFzZXMvZG93bmxvYWQvMC4xNy40L3dlYXNlbC0wLjE3LjQuMC1pbnN0YWxsZXIuZXhl'
+            'JyAtT3V0RmlsZSAkZXhlIC1Vc2VCYXNpY1BhcnNpbmcgLVRpbWVvdXRTZWMgNjAwCiAgICB9CiAgICBTdGFydC1Qcm9jZXNzIC1G'
+            'aWxlUGF0aCAkZXhlIC1Bcmd1bWVudExpc3QgJy9TJyAtRXJyb3JBY3Rpb24gU3RvcAogICAgZm9yICgkaSA9IDA7ICRpIC1sdCA0'
+            'MDsgJGkrKykgewogICAgICBTdGFydC1TbGVlcCAtU2Vjb25kcyAzCiAgICAgIGlmIChHZXQtQ2hpbGRJdGVtICdDOlxQcm9ncmFt'
+            'IEZpbGVzXFJpbWUnIC1SZWN1cnNlIC1GaWx0ZXIgJ1dlYXNlbFNldHVwLmV4ZScgLUVycm9yQWN0aW9uIFNpbGVudGx5Q29udGlu'
+            'dWUpIHsgYnJlYWsgfQogICAgfQogICAgJGltZU9rID0gJHRydWUKICAgIEwgJ+WFnOW6lei+k+WFpeazle+8iOWwj+eLvOavq++8'
+            'ieWuieijhSBPSycKICB9IGNhdGNoIHsgTCAoJ+WFnOW6lei+k+WFpeazleWksei0pTogJyArICRfLkV4Y2VwdGlvbi5NZXNzYWdl'
+            'KSB9Cn0KCiMgLS0tLS0tLS0tLSA3LiDmoYzpnaLlt6XlhbcgLS0tLS0tLS0tLQokYmF0ID0gQCcKQGVjaG8gb2ZmCmNoY3AgNjUw'
+            'MDEgPm51bAplY2hvIOato+WcqOWIt+aIkOS4reaWh+eVjOmdou+8jOivt+S4jeimgeWFs+eql+WPoy4uLgpwb3dlcnNoZWxsIC1O'
+            'b1Byb2ZpbGUgLUV4ZWN1dGlvblBvbGljeSBCeXBhc3MgLUZpbGUgIiVVU0VSUFJPRklMRSVcRGVza3RvcFxzZXQtY24ucHMxIgpl'
+            'Y2hvLgplY2hvIOWujOaIkOOAguahjOmdouWSjOW8gOWni+iPnOWNleW6lOivpeW3sue7j+aYr+S4reaWh+S6huOAggp0aW1lb3V0'
+            'IC90IDEwCidACnRyeSB7IFNldC1Db250ZW50IC1QYXRoIChKb2luLVBhdGggJGRlc2sgJ+WPmOS4reaWhy5iYXQnKSAtVmFsdWUg'
+            'JGJhdCAtRW5jb2RpbmcgQVNDSUkgfSBjYXRjaCB7fQoKdHJ5IHsKICAkc2VsZiA9ICRNeUludm9jYXRpb24uTXlDb21tYW5kLlBh'
+            'dGgKICBpZiAoJHNlbGYgLWFuZCAoVGVzdC1QYXRoICRzZWxmKSkgeyBDb3B5LUl0ZW0gJHNlbGYgKEpvaW4tUGF0aCAkZGVzayAn'
+            'c2V0LWNuLnBzMScpIC1Gb3JjZSB9Cn0gY2F0Y2gge30KCiMgLS0tLS0tLS0tLSA4LiDnirbmgIEgLS0tLS0tLS0tLQppZiAoJGxh'
+            'bmdPaykgewogICR1aSA9ICdUcnVlJwogICRub3RlID0gJ+S4reaWh+ivreiogOWMheW3suijheS4iu+8jOahjOmdouWkluWjs+W3'
+            'suWIt+aWsCcKfSBlbHNlIHsKICAkdWkgPSAnRmFsc2UnCiAgJG5vdGUgPSAn6L+Z5Y+w5py65Zmo5LiL6L295LiN5Yiw5Lit5paH'
+            '6K+t6KiA5YyF77yI57O757uf6ZWc5YOP6ZmQ5Yi277yJ77yM55WM6Z2i5L+d5oyB6Iux5paH77yM6L6T5YWl5rOV5ZKM5pe25Yy6'
+            '5bey5piv5Lit5paHJwp9ClNhdmUtU3RhdGUgJHVpIChbc3RyaW5nXSRsYW5nT2spIChbc3RyaW5nXSRpbWVPaykgJG5vdGUKCkwg'
+            'KCc9PT0g57uT5p2f77ya6K+t6KiA5YyFPScgKyAkbGFuZ09rICsgJyDovpPlhaXms5U9JyArICRpbWVPayArICcgPT09JykK'
+          ) -join ''
+          $cnPath = Join-Path $env:TEMP 'set-cn.ps1'
+          try {
+            [IO.File]::WriteAllBytes($cnPath, [Convert]::FromBase64String($cnB64))
+            Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',$cnPath) -WindowStyle Hidden
+            Write-Host '中文环境安装已在后台启动'
+          } catch { Write-Host ('中文环境启动失败: ' + $_) }
+
+          Write-Host '=== 6. 准备隧道客户端 ==='
+          $boreExe = $null
+          try {
+            $dir = Join-Path $env:TEMP 'bore'
+            $zip = Join-Path $env:TEMP 'bore.zip'
+            Invoke-WebRequest -Uri 'https://github.com/ekzhang/bore/releases/download/v0.5.3/bore-v0.5.3-x86_64-pc-windows-msvc.zip' -OutFile $zip -UseBasicParsing -TimeoutSec 120 | Out-Null
+            Expand-Archive -Path $zip -DestinationPath $dir -Force
+            $boreExe = (Get-ChildItem -Path $dir -Recurse -Filter 'bore.exe' | Select-Object -First 1).FullName
+            Write-Host ('bore.exe = ' + $boreExe)
+          } catch { Write-Host ('bore 下载跳过: ' + $_) }
+
+          function Get-CnState {
+            $p = Join-Path $env:TEMP 'cn-ready.txt'
+            if (Test-Path $p) {
+              $t = [string](Get-Content $p -Raw -ErrorAction SilentlyContinue)
+              if ($t) { return (($t -replace "`r?`n", ' | ').Trim()) }
+            }
+            return '检测中（1-5 分钟出结果；不用注销，脚本会自己刷桌面）'
+          }
+
+          function Push-Status([string]$addr, [string]$cn) {
+            $lines = @(
+              '# Windows 白嫖机',
+              '',
+              '- RDP 地址: ' + $addr,
+              '- 通道: ' + $script:TKind,
+              '- 用户名: ' + $hostname + '\runneradmin',
+              '- 用户名(简写): .\runneradmin',
+              '- 密码: ' + $pw,
+              '- 密码是否实测通过: ' + $(if ($pw) { '是' } else { '否' }),
+              '- 系统: Windows Server 2025 Datacenter',
+              '- 时区: 北京时间 (UTC+8)',
+              '- 中文环境: ' + $cn,
+              '- 中文提示: 不用注销也不用重启；界面没变就双击桌面「变中文.bat」',
+              '- RDP 服务: ' + $ts,
+              '- 时间: ' + (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss') + ' UTC'
+            )
+            $body = $lines -join "`n"
+            $api = 'https://api.github.com/repos/' + $env:GITHUB_REPOSITORY + '/contents/status.md'
+            $h = @{ Authorization = 'token ' + $env:GH_TOKEN; 'User-Agent' = 'gh'; Accept = 'application/vnd.github+json' }
+            $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($body))
+            try {
+              $ex = Invoke-RestMethod -Uri $api -Headers $h -ErrorAction Stop
+              $p = @{ message = 'ci: rdp'; content = $b64; sha = $ex.sha; branch = 'main' } | ConvertTo-Json -Compress
+            } catch {
+              $p = @{ message = 'ci: rdp'; content = $b64; branch = 'main' } | ConvertTo-Json -Compress
+            }
+            try {
+              Invoke-RestMethod -Uri $api -Method Put -Headers $h -Body $p -ContentType 'application/json; charset=utf-8' | Out-Null
+              Write-Host ('status.md <- ' + $addr + ' / ' + $pw)
+            } catch { Write-Host ('回写失败: ' + $_) }
+          }
+
+          # ===== 隧道：多路兜底 =====
+          $script:TAddr = ''
+          $script:TKind = '检测中'
+          $script:TStart = Get-Date
+          $script:TTtl = 0
+
+          function Stop-AllTunnel {
+            Get-Process ssh, bore, ngrok -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+          }
+
+          function Wait-Addr([string]$file, [int]$sec) {
+            for ($i = 0; $i -lt $sec; $i++) {
+              Start-Sleep -Seconds 2
+              $t = ''
+              try { $t = [string](Get-Content $file -Raw -ErrorAction SilentlyContinue) } catch {}
+              if ($t) {
+                $m = [regex]::Match($t, 'tcp://([A-Za-z0-9][A-Za-z0-9.\-]*:\d{2,5})')
+                if (-not $m.Success) { $m = [regex]::Match($t, '([A-Za-z0-9][A-Za-z0-9.\-]*(?:\.pinggy-free\.link|\.pinggy\.link|\.ngrok\.io|\.ngrok-free\.app|\.ngrok\.app|\.ngrok-free\.dev|bore\.pub):\d{2,5})') }
+                if ($m.Success) { return $m.Groups[1].Value }
+              }
+            }
+            return ''
+          }
+
+          function Start-Ngrok {
+            $dir = Join-Path $env:TEMP 'ngrok'
+            $exe = Join-Path $dir 'ngrok.exe'
+            if (-not (Test-Path $exe)) {
+              try {
+                $z = Join-Path $env:TEMP 'ngrok.zip'
+                Invoke-WebRequest -Uri 'https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip' -OutFile $z -UseBasicParsing -TimeoutSec 150 | Out-Null
+                Expand-Archive -Path $z -DestinationPath $dir -Force
+              } catch { Write-Host ('ngrok 下载失败: ' + $_) }
+            }
+            if (-not (Test-Path $exe)) { return $false }
+            $o = Join-Path $env:TEMP 'ngrok.log'
+            $e = Join-Path $env:TEMP 'ngrok.err'
+            Remove-Item $o,$e -ErrorAction SilentlyContinue
+            Start-Process -FilePath $exe -ArgumentList 'tcp','3389','--authtoken',$env:NGROK_TOKEN,'--log=stdout','--log-format=logfmt' -RedirectStandardOutput $o -RedirectStandardError $e -NoNewWindow
+            $a = Wait-Addr $o 40
+            if (-not $a) {
+              Write-Host ('ngrok 未出地址: ' + [string](Get-Content $o -Raw -ErrorAction SilentlyContinue))
+              return $false
+            }
+            $script:TAddr = $a
+            $script:TKind = 'ngrok（不限时）'
+            $script:TTtl = 0
+            return $true
+          }
+
+          function Start-Pinggy {
+            $o = Join-Path $env:TEMP 'pinggy.log'
+            Remove-Item $o -ErrorAction SilentlyContinue
+            $c = 'ssh -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o PreferredAuthentications=password -o PubkeyAuthentication=no -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -R0:localhost:3389 tcp@free.pinggy.io < NUL > "' + $o + '" 2>&1'
+            Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', $c -WindowStyle Hidden
+            $a = Wait-Addr $o 40
+            if (-not $a) {
+              Write-Host ('pinggy 未出地址: ' + [string](Get-Content $o -Raw -ErrorAction SilentlyContinue))
+              return $false
+            }
+            $script:TAddr = $a
+            $script:TKind = 'pinggy（每 50 分钟自动换新地址）'
+            $script:TTtl = 50
+            return $true
+          }
+
+          function Start-BoreTunnel {
+            if (-not $boreExe) { return $false }
+            if (-not (Test-Path $boreExe)) { return $false }
+            $o = Join-Path $env:TEMP 'bore.out'
+            $e = Join-Path $env:TEMP 'bore.err'
+            Remove-Item $o,$e -ErrorAction SilentlyContinue
+            Start-Process -FilePath $boreExe -ArgumentList 'local','3389','--to','bore.pub' -RedirectStandardOutput $o -RedirectStandardError $e -NoNewWindow
+            for ($i = 0; $i -lt 15; $i++) {
+              Start-Sleep -Seconds 2
+              $t = [string](Get-Content $o -Raw -ErrorAction SilentlyContinue) + [string](Get-Content $e -Raw -ErrorAction SilentlyContinue)
+              $m = [regex]::Match($t, 'listening at (bore\.pub:\d+)')
+              if ($m.Success) {
+                $script:TAddr = $m.Groups[1].Value
+                $script:TKind = 'bore'
+                $script:TTtl = 0
+                return $true
+              }
+            }
+            return $false
+          }
+
+          function Open-Tunnel {
+            Stop-AllTunnel
+            $script:TAddr = ''
+            if ($env:NGROK_TOKEN) {
+              Write-Host '隧道：尝试 ngrok'
+              if (Start-Ngrok) { $script:TStart = Get-Date; return $true }
+              Stop-AllTunnel
+            }
+            Write-Host '隧道：尝试 pinggy'
+            if (Start-Pinggy) { $script:TStart = Get-Date; return $true }
+            Stop-AllTunnel
+            Write-Host '隧道：尝试 bore'
+            if (Start-BoreTunnel) { $script:TStart = Get-Date; return $true }
+            return $false
+          }
+
+          Write-Host '=== 7. 建立隧道 ==='
+          $last = ''
+          if (Open-Tunnel) {
+            $last = $script:TAddr
+            Write-Host ('隧道地址 = ' + $last + '  通道 = ' + $script:TKind)
+            Push-Status $last (Get-CnState)
+            Write-Output ('::notice title=RDP::mstsc /v:' + $last + '  密码=' + $pw)
+          } else {
+            Write-Host '所有隧道都没成功，地址留空'
+            Push-Status '' (Get-CnState)
+          }
+
+          $runMin = 350
+          if ($env:RUN_MINUTES) { try { $runMin = [int]$env:RUN_MINUTES } catch {} }
+          if ($runMin -lt 5) { $runMin = 5 }
+          if ($runMin -gt 350) { $runMin = 350 }
+          $deadlineAt = (Get-Date).AddMinutes($runMin)
+          $cnPushed = $false
+          Write-Host ('=== 8. 保活 + 重连（' + $runMin + ' 分钟后自动结束）===')
+          while ($true) {
+            if ((Get-Date) -gt $deadlineAt) { Write-Host 'time is up, bye'; break }
+            Start-Sleep -Seconds 45
+            $need = $false
+            if ($script:TTtl -gt 0) {
+              if (((Get-Date) - $script:TStart).TotalMinutes -ge $script:TTtl) { Write-Host '隧道到期，续期'; $need = $true }
+            }
+            if (-not $need) {
+              if (-not (Get-Process ssh, bore, ngrok -ErrorAction SilentlyContinue)) { Write-Host '隧道进程消失，重连'; $need = $true }
+            }
+            if ($need) {
+              if (Open-Tunnel) {
+                if ($script:TAddr -and $script:TAddr -ne $last) {
+                  $last = $script:TAddr
+                  Write-Host ('新隧道地址 = ' + $last)
+                  Push-Status $last (Get-CnState)
+                }
+              }
+            }
+            if (-not $cnPushed -and (Test-Path (Join-Path $env:TEMP 'cn-ready.txt'))) {
+              $cnPushed = $true
+              Push-Status $last (Get-CnState)
+              Write-Host '=== 中文环境就绪，状态已更新 ==='
+            }
+            Write-Host ('alive ' + (Get-Date).ToUniversalTime().ToString('HH:mm:ss') + ' ' + $last)
+          }
